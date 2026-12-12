@@ -4,7 +4,7 @@ Deploying a real, full-stack web application to **Red Hat OpenShift** (ROSA – 
 
 The application is **[CarieraTaDeVis](https://github.com/georgianamarin1/platformavocationala)**, a career-guidance platform I built as my dissertation project (Next.js 16, React 19, TypeScript, PostgreSQL, JWT authentication). This repository holds everything about **how it runs on the cluster**. The application code lives in its own repository, the same way development and platform teams usually work.
 
-> **Status:** application and database deployed and tested end to end. Health checks, scaling, resource limits and Ansible automation are next (see [Roadmap](#roadmap)).
+> **Status:** application and database deployed and tested end to end, with resource limits, health checks, scaling and fully declarative manifests. Ansible automation is next (see [Roadmap](#roadmap)).
 
 ---
 
@@ -45,7 +45,12 @@ The database Service is **internal only**. No Route points to it, so it can only
 | **Persistent storage** | Deleted the database pod on purpose; OpenShift recreated it and the data was still there, because it lives on a PVC. |
 | **Networking & TLS** | Exposed the app through an edge-terminated Route with HTTP→HTTPS redirect, required by the app's `secure` session cookie. |
 | **Service discovery** | The app reaches the database by Service name (`postgresql`) through cluster DNS, independent of pod IPs. |
-| **Troubleshooting** | Inspected builds, logs and the database with `oc logs`, `oc exec`, `oc rsh` and `psql`. |
+| **Resource management** | Measured real usage with `oc adm top pods`, then replaced the project defaults with sized requests and limits; checked the effect against the namespace ResourceQuota. |
+| **Health checks** | HTTP readiness and liveness probes, so traffic only reaches pods that answer and hung pods are restarted. |
+| **Scaling & self-healing** | Scaled the app to 3 replicas behind one Service, deleted a pod and watched it get replaced with no downtime. Possible because the app is stateless (JWT session, data in PostgreSQL). |
+| **Declarative manifests** | Every object (build, image stream, deployments, services, route, storage) is described in YAML and applied with `oc apply`. |
+| **Migration off a deprecated API** | Moved PostgreSQL from a `DeploymentConfig` (deprecated since OpenShift 4.14) to a standard `Deployment`, reusing the same persistent volume, with a database backup and a rollback plan. |
+| **Troubleshooting** | Inspected builds, logs, endpoints and the database with `oc logs`, `oc exec`, `oc rsh`, `psql` and EndpointSlices. |
 
 ---
 
@@ -54,11 +59,22 @@ The database Service is **internal only**. No Route points to it, so it can only
 ```
 .
 ├── manifests/
-│   └── platforma-env.yaml     # env vars for the app Deployment (values + Secret refs)
+│   ├── platforma/
+│   │   ├── imagestream.yaml   # where the built image is stored
+│   │   ├── buildconfig.yaml   # S2I build from the app repository
+│   │   ├── deployment.yaml    # app: env, Secret refs, resources, probes
+│   │   ├── service.yaml       # internal address, load-balances replicas
+│   │   └── route.yaml         # public HTTPS entry point
+│   └── postgresql/
+│       ├── pvc.yaml           # 1 Gi persistent disk
+│       ├── deployment.yaml    # PostgreSQL 15 (Recreate strategy)
+│       └── service.yaml       # internal-only database address
 ├── docs/
 │   └── persistence-test.png   # proof that data survives pod deletion
 └── README.md
 ```
+
+Secrets are deliberately **not** in this repository. They are created directly in the cluster (see below) and the manifests only reference them by name.
 
 ---
 
@@ -98,10 +114,7 @@ The S2I builder installs all dependencies, runs `next build`, prunes dev depende
 
 ### 4. Configuration
 
-```powershell
-oc patch deployment platforma --patch-file manifests/platforma-env.yaml
-oc rollout status deployment/platforma
-```
+Configuration lives in `manifests/platforma/deployment.yaml` (it started as a YAML patch, later folded into the full manifest).
 
 | Variable | Source |
 |---|---|
@@ -141,6 +154,69 @@ SELECT id, name, email, created_at FROM users;
 
 ---
 
+## Declarative deployment
+
+After the first, command-by-command setup, everything was rewritten as clean manifests. The full environment (apart from the two Secrets) is now applied with:
+
+```powershell
+oc apply -f manifests/postgresql/
+oc apply -f manifests/platforma/
+```
+
+The manifests were written from `oc get -o yaml` exports, with everything the cluster generates removed (`uid`, `resourceVersion`, `status`, `clusterIP`, the generated route host, the namespace). That keeps them portable to any project. The raw exports are git-ignored: the BuildConfig export contained **webhook secrets**, which were also left out of the clean manifest.
+
+---
+
+## Day-2 operations
+
+### Resource requests and limits
+
+The project's LimitRange gave every container 64Mi / 1000Mi of memory by default. I measured real usage first:
+
+```powershell
+oc adm top pods
+```
+
+The app used about 54Mi at rest, so I set requests and limits with headroom for traffic:
+
+| Container | Requests | Limits |
+|---|---|---|
+| platforma | 50m CPU, 128Mi | 500m CPU, 512Mi |
+| postgresql | 20m CPU, 128Mi | 500m CPU, 512Mi |
+
+PostgreSQL had 512Mi reserved by the template while using ~60Mi; lowering its request freed quota for the rest of the project.
+
+### Health checks
+
+- **Readiness probe** (`GET /` every 10 s): a pod gets traffic only once it answers, which is what makes rolling updates truly zero-downtime.
+- **Liveness probe** (`GET /` every 20 s, after 30 s, 3 failures): a hung app is restarted automatically.
+
+`/api/auth/me` was not used because it answers 401 without a session, which the probe would read as a failure.
+
+### Scaling and self-healing
+
+```powershell
+oc scale deployment/platforma --replicas=3
+oc get endpointslices -l kubernetes.io/service-name=platforma
+oc delete pod <one-of-the-pods>
+oc get pods -w
+```
+
+Three identical pods sat behind one Service. The deleted pod was replaced in about 13 seconds and only received traffic after passing its readiness probe, while the other two kept serving users. Login kept working whichever pod answered, because the app is **stateless**: the session is a JWT cookie and all data is in PostgreSQL.
+
+### Migrating PostgreSQL from DeploymentConfig to Deployment
+
+The `postgresql-persistent` template creates a `DeploymentConfig`, deprecated since OpenShift 4.14. The migration:
+
+1. Backed up the database: `oc exec dc/postgresql -- pg_dump -d platformavocationala`
+2. Scaled the DeploymentConfig to 0 to release the `ReadWriteOnce` volume
+3. Applied the new `Deployment` (strategy `Recreate`, same PVC, same Secret, same probes)
+4. Verified the data and the Service endpoints, then deleted the DeploymentConfig
+
+A rollback plan was ready (delete the Deployment, restore the Service selector, scale the DeploymentConfig back to 1) but was not needed.
+
+---
+
 ## Persistence test
 
 ```powershell
@@ -160,16 +236,19 @@ The pod was replaced by a new one (different name). The user account created bef
 - **OpenShift Local on a 16 GB laptop.** I first tried running the full cluster locally with OpenShift Local (CRC). I worked through an account activation issue, disk space (the bundle needs ~50 GB free) and a network error during setup. The VM still could not start: it needs 10.5 GB of free RAM plus Hyper-V overhead, and Windows alone keeps ~5 GB. I moved to the Developer Sandbox (a managed OpenShift cluster on AWS). The local installation is ready for when the laptop gets more memory.
 - **Wrong port.** Next.js listens on 3000 by default, while the Service created by S2I targets 8080. I fixed it with a `PORT` environment variable, without touching the application code.
 - **Login only works over HTTPS.** In production the app marks its session cookie as `secure`, so browsers drop it on plain HTTP. I used an edge-terminated Route instead of a plain `oc expose`.
+- **Service with no endpoints after the migration.** The new database pod was `1/1 Running` but the Service had no endpoints, so the app could not reach the database. `oc apply` had **merged** the new selector (`deployment: postgresql`) with the old one (`name: postgresql`) instead of replacing it: it only removes fields it applied itself, and the Service had been created by a template. I replaced the selector with `oc set selector` and confirmed the fix with EndpointSlices. Lesson: after any label or selector change, check the endpoints, not just the pods.
 - **Outdated template default.** The PostgreSQL template defaults to version 10, but the schema uses `gen_random_uuid()` (built in since PostgreSQL 13). I listed the available image tags and the template parameters first, then pinned version 15.
 
 ---
 
 ## Roadmap
 
-- [ ] Readiness and liveness probes for the app
-- [ ] Resource requests and limits
-- [ ] Horizontal scaling and self-healing demo
-- [ ] Full manifests exported as YAML (Deployment, Service, Route) instead of imperative commands
+- [x] Readiness and liveness probes for the app
+- [x] Resource requests and limits
+- [x] Horizontal scaling and self-healing demo
+- [x] Full manifests as YAML, applied declaratively
+- [x] Migrate PostgreSQL from DeploymentConfig to Deployment
+- [ ] Horizontal Pod Autoscaler (HPA)
 - [ ] Automate the whole deployment with Ansible (`kubernetes.core` / `redhat.openshift` collections)
 - [ ] GitHub webhook for automatic rebuilds on push
 - [ ] Cluster-admin topics (RBAC, SCCs, Operators) on a full cluster

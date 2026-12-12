@@ -1,0 +1,14 @@
+# 1 Gi persistent disk for the database (AWS EBS). Data survives pod restarts.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgresql
+  labels:
+    app: postgresql
+    app.kubernetes.io/part-of: carieratadevis
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi

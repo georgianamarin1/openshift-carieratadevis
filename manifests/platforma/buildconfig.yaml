@@ -1,0 +1,32 @@
+# Source-to-Image build: clones the app repo and builds it with Node.js 22 (UBI 9).
+# Webhook triggers are intentionally left out: their secrets must not live in Git.
+apiVersion: build.openshift.io/v1
+kind: BuildConfig
+metadata:
+  name: platforma
+  labels:
+    app: platforma
+    app.kubernetes.io/part-of: carieratadevis
+spec:
+  runPolicy: Serial
+  successfulBuildsHistoryLimit: 5
+  failedBuildsHistoryLimit: 5
+  source:
+    type: Git
+    git:
+      uri: https://github.com/georgianamarin1/platformavocationala
+  strategy:
+    type: Source
+    sourceStrategy:
+      from:
+        kind: ImageStreamTag
+        name: nodejs:22-ubi9
+        namespace: openshift
+  output:
+    to:
+      kind: ImageStreamTag
+      name: platforma:latest
+  triggers:
+    - type: ConfigChange
+    - type: ImageChange   # rebuild when Red Hat updates the Node.js base image
+      imageChange: {}

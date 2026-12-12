@@ -1,0 +1,17 @@
+# Internal-only address of the database (no Route: not reachable from the internet).
+# The app connects with DB_HOST=postgresql.
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgresql
+  labels:
+    app: postgresql
+    app.kubernetes.io/part-of: carieratadevis
+spec:
+  selector:
+    deployment: postgresql
+  ports:
+    - name: postgresql
+      port: 5432
+      targetPort: 5432
+      protocol: TCP
